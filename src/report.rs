@@ -125,14 +125,75 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// The endings of files that people have.
-const FILES: [&str; 72] = [
+const FILES: [&str; 77] = [
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "png", "jpg",
     "jpeg", "gif", "webp", "heic", "svg", "psd", "mp3", "wav", "m4a", "flac", "mid", "midi", "mp4",
     "mov", "mkv", "webm", "zip", "srt", "epub", "psb", "pcraft", "tif", "tiff", "bmp", "tga",
     "avif", "heif", "exr", "hdr", "xcf", "kra", "ora", "jxl", "dng", "cr2", "cr3", "nef", "arw",
     "raf", "orf", "rw2", "ai", "eps", "indd", "idml", "fig", "odt", "ods", "odp", "json", "html",
-    "aif", "aiff", "ogg", "avi", "dxf", "dwg", "step", "stl",
+    "aif", "aiff", "ogg", "avi", "dxf", "dwg", "step", "stl", "7z", "3ds", "3mf", "3gp", "3fr",
 ];
+
+/// The end of a word that looks like the name of a file: "scan.dcm", also with text of a language
+/// without spaces behind it. Not a version (0.2.1-beta.9), a web address or a place in code (a.rs:12).
+fn file_end(word: &str) -> Option<usize> {
+    let n = word
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .rfind('.')?;
+    let len = word[n + 1..]
+        .bytes()
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    let (end, next) = word[n + 1..].split_at(len);
+    let mut next = next.chars();
+    (n > 0
+        && len > 1
+        && !end.starts_with(|c: char| c.is_ascii_digit())
+        && !["com", "org", "net", "io"].contains(&end.to_ascii_lowercase().as_str())
+        && !word.contains("://")
+        && match next.next() {
+            Some(':') => !next.next().is_some_and(|c| c.is_ascii_digit()),
+            c => !c.is_some_and(|c| "/\\-_@".contains(c)),
+        })
+    .then_some(n + 1 + len)
+}
+
+/// "Couldn't open Anna Miller: denied": all from the word "open" to the first ": " is a name,
+/// also with no ending. The error behind it often has the same name again.
+fn no_names(text: &str) -> String {
+    let low = text.to_ascii_lowercase();
+    let from = [
+        "couldn't",
+        "couldn’t",
+        "could not",
+        "cannot",
+        "can't",
+        "can’t",
+        "failed to",
+        "unable to",
+    ]
+    .iter()
+    .flat_map(|a| ["open", "place", "read", "write"].map(|b| format!("{a} {b} ")))
+    .filter_map(|start| Some(low.find(&start)? + start.len()))
+    .min();
+    let name = from.and_then(|from| {
+        let rest = &text[from..];
+        let colon = |n: &usize| rest[n + 1..].starts_with(char::is_whitespace);
+        Some((
+            from,
+            &rest[..rest.match_indices(':').map(|(n, _)| n).find(colon)?],
+        ))
+    });
+    let Some((from, name)) = name else {
+        return text.into();
+    };
+    let rest = no_names(&text[from + name.len()..]);
+    match name {
+        "" | "[path]" | "[name]" => format!("{}{name}{rest}", &text[..from]),
+        _ if name.len() < 3 => format!("{}[file]{rest}", &text[..from]),
+        _ => format!("{}[file]{}", &text[..from], rest.replace(name, "[file]")),
+    }
+}
 
 /// One word of an error text: a web address loses its `?...`, a mail address and the name of a file go.
 fn bare(word: &str) -> String {
@@ -146,6 +207,8 @@ fn bare(word: &str) -> String {
         .is_some_and(|(who, at)| !who.is_empty() && at.contains('.'))
     {
         format!("[mail]{rest}")
+    } else if let Some(n) = file_end(text) {
+        format!("[file]{}", &word[n..])
     } else if name
         .rsplit_once('.')
         .is_some_and(|(_, end)| FILES.contains(&end.to_ascii_lowercase().as_str()))
@@ -217,8 +280,9 @@ pub fn clean(text: &str) -> String {
         }
     }
     let mut words: Vec<String> = Vec::new();
-    for word in out.split_inclusive(char::is_whitespace).map(bare) {
-        if word.starts_with("[file]") {
+    for raw in no_names(&out).split_inclusive(char::is_whitespace) {
+        let word = bare(raw);
+        if word.starts_with("[file]") && !raw.starts_with("[file]") {
             // The name of a file can have spaces, so the words before it go too, back to a ":".
             // Only the start of the sentence stays: "Could not open".
             let is = |n: usize, all: &[&str]| {
@@ -239,7 +303,66 @@ pub fn clean(text: &str) -> String {
         }
         words.push(word);
     }
-    words.concat()
+    no_ips(&words.concat())
+}
+
+/// `[ip]` in place of every IPv4 and IPv6 address, with its brackets, zone and port.
+fn no_ips(text: &str) -> String {
+    let part = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let b = text.as_bytes();
+    let (mut out, mut done, mut i) = (String::new(), 0, 0);
+    while i < b.len() {
+        if !part(b[i]) {
+            i += 1;
+            continue;
+        }
+        let mut from = i;
+        while i < b.len() && part(b[i]) {
+            i += 1;
+        }
+        let mut to = i;
+        // "host:10.0.0.1" and "10.0.0.1: refused": one ":" or "." at an end is not of the address.
+        if b[from] == b':' && b.get(from + 1) != Some(&b':') {
+            from += 1;
+        }
+        while to > from
+            && (b[to - 1] == b'.' || b[to - 1] == b':' && !text[from..to].ends_with("::"))
+        {
+            to -= 1;
+        }
+        let run = &text[from..to];
+        let v6 =
+            run.parse::<std::net::Ipv6Addr>().is_ok() && run.bytes().any(|x| x.is_ascii_hexdigit());
+        let v4 = run.parse::<std::net::Ipv4Addr>().is_ok()
+            || run.parse::<std::net::SocketAddrV4>().is_ok();
+        if !(v4 || v6) || from > 0 && word(b[from - 1]) {
+            continue;
+        }
+        if v6 && b.get(to) == Some(&b'%') {
+            to += 1;
+            while b.get(to).is_some_and(|x| word(*x)) {
+                to += 1;
+            }
+        }
+        if b.get(to).is_some_and(|x| word(*x)) {
+            continue;
+        }
+        if v6 && from > 0 && b[from - 1] == b'[' && b.get(to) == Some(&b']') {
+            from -= 1;
+            to += 1;
+            if b.get(to) == Some(&b':') && b.get(to + 1).is_some_and(u8::is_ascii_digit) {
+                to += 1;
+                while b.get(to).is_some_and(u8::is_ascii_digit) {
+                    to += 1;
+                }
+            }
+        }
+        out += &text[done..from];
+        out += "[ip]";
+        (done, i) = (to, i.max(to));
+    }
+    out + &text[done..]
 }
 
 fn command(name: &str) -> Command {

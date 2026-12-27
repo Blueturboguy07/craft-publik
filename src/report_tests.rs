@@ -98,6 +98,55 @@ fn cleaning_takes_out_paths_names_and_tokens() {
             "The layer 'Ann's face' can't be locked",
             "The layer [name] can't be locked",
         ),
+        (
+            "Couldn't open Anna Miller.dcm: not a picture",
+            "Couldn't open [file]: not a picture",
+        ),
+        (
+            "Couldn't open Anna Miller.dcm: Anna Miller.dcm: codec: bad",
+            "Couldn't open [file]: [file]: codec: bad",
+        ),
+        (
+            "Could not write Anna Miller.xmp: denied",
+            "Could not write [file]: denied",
+        ),
+        (
+            "Couldn't open Miller divorce.afphoto",
+            "Couldn't open [file]",
+        ),
+        (
+            "Couldn't place Anna Miller: Anna Miller: codec: bad",
+            "Couldn't place [file]: [file]: codec: bad",
+        ),
+        (
+            "Sorry. Failed to open Anna Miller:\nCould not read Anna: gone",
+            "Sorry. Failed to open [file]:\nCould not read [file]: gone",
+        ),
+        (
+            "Anna Miller.dcmを開けませんでした: x, 无法打开 Anna.dcm：codec",
+            "[file]を開けませんでした: [file]：codec",
+        ),
+        (
+            "/Users/anna/Documents/My Taxes 2025.pdf not found",
+            "[path]",
+        ),
+        (r"C:\Users\Anna\Desktop\letter to Bob.docx", "[path]"),
+        (
+            "ENOENT: no such file or directory, open 'holiday photo.heic'",
+            "ENOENT: no such file or directory, open [name]",
+        ),
+        (
+            "Version 0.21.1-publik.9 failed at https://publikhq.com/api/v1",
+            "Version 0.21.1-publik.9 failed at https://publikhq.com/api/v1",
+        ),
+        (
+            "std::fmt::Error on https://publikhq.com, publikhq.com, e.g. 1.5x at a.rs:12",
+            "std::fmt::Error on https://publikhq.com, publikhq.com, e.g. 1.5x at a.rs:12",
+        ),
+        (
+            "192.168.1.20:8080 and [2001:db8::1]:443 refused, fe80::1%en0 at 12:30:05",
+            "[ip] and [ip] refused, [ip] at 12:30:05",
+        ),
         ("5\" wide, größe 7 😀", "5\" wide, größe 7 😀"),
     ] {
         assert_eq!(clean(dirty), good);
