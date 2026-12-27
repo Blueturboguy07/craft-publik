@@ -23,10 +23,15 @@
 
 pub mod client;
 pub mod credential;
+#[cfg(all(target_os = "macos", feature = "egui"))]
+#[allow(unsafe_code)]
+mod dock;
 pub mod gate;
 pub mod http;
 pub mod own_key;
 pub mod provision;
+#[cfg(feature = "egui")]
+pub mod report;
 pub mod settings;
 pub mod telemetry;
 #[cfg(feature = "egui")]
@@ -82,6 +87,10 @@ pub struct Endpoints {
     pub opened: &'static str,
     /// The event sent every 30 minutes after it.
     pub active: &'static str,
+    /// `POST`: one bug report (`report`).
+    pub report: &'static str,
+    /// The heading of the page of `report`.
+    pub report_title: &'static str,
 }
 
 impl Endpoints {
@@ -91,6 +100,8 @@ impl Endpoints {
         telemetry: "/api/v1/telemetry",
         opened: "app_opened",
         active: "active_session",
+        report: "/api/report",
+        report_title: "Report a Bug",
     };
 }
 
