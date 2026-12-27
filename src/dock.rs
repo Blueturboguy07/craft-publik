@@ -15,6 +15,13 @@ extern "C-unwind" fn dock_menu(_: &AnyObject, _: Sel, _app: *mut AnyObject) -> *
 }
 
 extern "C-unwind" fn pressed(_: &AnyObject, _: Sel, _item: *mut AnyObject) {
+    // The Dock does not bring the app to the front, and `open` cannot when the app is hidden.
+    // SAFETY: AppKit calls this on the main thread, and `unhide:` takes no sender.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, unhide: std::ptr::null_mut::<AnyObject>()];
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    }
     if let Some(open) = OPEN.get() {
         open();
     }

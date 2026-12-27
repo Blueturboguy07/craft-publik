@@ -12,8 +12,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use egui::{
-    pos2, vec2, Button, Color32, Context, Key, Rect, Response, RichText, Stroke, TextEdit,
-    TextStyle, Ui, Vec2,
+    pos2, vec2, Button, Color32, Context, Event, Key, Rect, Response, RichText, Stroke, TextEdit,
+    TextStyle, Ui, Vec2, ViewportCommand, ViewportId,
 };
 use image::{
     codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageDecoder, ImageReader,
@@ -51,9 +51,36 @@ static LOG: Mutex<[Vec<String>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 pub fn open() {
     OPEN.store(true, SeqCst);
     if let Some(ctx) = CTX.get() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
+        // `Focus` does not bring back a window that is minimized.
+        for c in [ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, c);
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
+}
+
+/// Closes the page, for an app that must ask something now (work that is not saved). The text stays.
+pub fn close() {
+    OPEN.store(false, SeqCst);
+}
+
+/// Runs the `logic` of an app that has its shortcuts there. While the page covers the app, keys,
+/// clicks and dropped files are not for the app. Only Quit (Cmd+Q, Ctrl+Q) passes.
+pub fn behind<T>(ctx: &Context, logic: impl FnOnce() -> T) -> T {
+    if !is_open() {
+        return logic();
+    }
+    let events = ctx.input_mut(|i| {
+        i.raw.dropped_files.clear();
+        let mut quit = i.events.clone();
+        quit.retain(
+            |e| matches!(e, Event::Key { key: Key::Q, modifiers, .. } if modifiers.command),
+        );
+        std::mem::replace(&mut i.events, quit)
+    });
+    let out = logic();
+    ctx.input_mut(|i| i.events = events);
+    out
 }
 
 /// True while the page covers the app. The app's native menu must not run its commands then.
@@ -98,10 +125,13 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// The endings of files that people have.
-const FILES: [&str; 32] = [
+const FILES: [&str; 72] = [
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "png", "jpg",
     "jpeg", "gif", "webp", "heic", "svg", "psd", "mp3", "wav", "m4a", "flac", "mid", "midi", "mp4",
-    "mov", "mkv", "webm", "zip", "srt", "epub",
+    "mov", "mkv", "webm", "zip", "srt", "epub", "psb", "pcraft", "tif", "tiff", "bmp", "tga",
+    "avif", "heif", "exr", "hdr", "xcf", "kra", "ora", "jxl", "dng", "cr2", "cr3", "nef", "arw",
+    "raf", "orf", "rw2", "ai", "eps", "indd", "idml", "fig", "odt", "ods", "odp", "json", "html",
+    "aif", "aiff", "ogg", "avi", "dxf", "dwg", "step", "stl",
 ];
 
 /// One word of an error text: a web address loses its `?...`, a mail address and the name of a file go.
@@ -155,6 +185,12 @@ pub fn clean(text: &str) -> String {
         }) {
             i += n + 2;
             out += "[name]";
+        } else if let Some(n) = (starts && "'‘".contains(c[i]))
+            .then(|| (i + 1..c.len()).find(|n| "'’".contains(c[*n]) && !word(n + 1)))
+            .flatten()
+        {
+            i = n + 1;
+            out += "[name]";
         } else if starts
             && (has(i, "~/")
                 || has(i, "\\\\")
@@ -180,7 +216,30 @@ pub fn clean(text: &str) -> String {
             i += 1;
         }
     }
-    out.split_inclusive(char::is_whitespace).map(bare).collect()
+    let mut words: Vec<String> = Vec::new();
+    for word in out.split_inclusive(char::is_whitespace).map(bare) {
+        if word.starts_with("[file]") {
+            // The name of a file can have spaces, so the words before it go too, back to a ":".
+            // Only the start of the sentence stays: "Could not open".
+            let is = |n: usize, all: &[&str]| {
+                words
+                    .get(n)
+                    .is_some_and(|w| all.contains(&w.trim_end().to_lowercase().as_str()))
+            };
+            let from = words.iter().rposition(|w| w.trim_end().ends_with(':'));
+            let from = from.map_or(0, |n| n + 1);
+            let stay = if is(from, &["couldn't", "couldn’t", "cannot", "can't", "can’t"]) {
+                2
+            } else if is(from, &["could", "failed", "unable"]) && is(from + 1, &["not", "to"]) {
+                3
+            } else {
+                0
+            };
+            words.truncate(from + stay);
+        }
+        words.push(word);
+    }
+    words.concat()
 }
 
 fn command(name: &str) -> Command {

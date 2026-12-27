@@ -126,7 +126,8 @@ impl GateUi for SlotUi {
 ///
 /// The gate also draws the page "Report a Bug" (`report`) in place of the app, before and after
 /// the sign-in. The app puts `report::button(ui, 32.0)` at the right end of its top bar and calls
-/// `report::open()` from its Help menu.
+/// `report::open()` from its Help menu. An app that has its shortcuts in `logic` wraps that call
+/// in `report::behind`.
 pub struct Gate {
     app: AppInfo,
     slot: Arc<Mutex<Option<Shown>>>,

@@ -47,7 +47,7 @@ fn cleaning_takes_out_paths_names_and_tokens() {
         ),
         (
             "Could not open '/home/ann/a b.psd' again",
-            "Could not open '[path]' again",
+            "Could not open [name] again",
         ),
         (
             r"C:\Users\Ann Lee\x.psd: No such file (os error 2)",
@@ -85,6 +85,18 @@ fn cleaning_takes_out_paths_names_and_tokens() {
         (
             "No account for ann.b@example.com.",
             "No account for [mail].",
+        ),
+        (
+            "Couldn't open My holiday photo.tif: not a TIFF file",
+            "Couldn't open [file]: not a TIFF file",
+        ),
+        (
+            "Save failed: Letter to Bob.pcraft is locked",
+            "Save failed: [file] is locked",
+        ),
+        (
+            "The layer 'Ann's face' can't be locked",
+            "The layer [name] can't be locked",
         ),
         ("5\" wide, größe 7 😀", "5\" wide, größe 7 😀"),
     ] {
@@ -194,7 +206,8 @@ fn a_failure_is_one_plain_sentence() {
     );
 }
 
-/// The gate shows the page before and after the sign-in, and the app draws nothing below it.
+/// The gate shows the page before and after the sign-in, and the app draws nothing below it. An
+/// app that has its shortcuts in `logic` does not see the keys of the page.
 #[test]
 fn the_gate_shows_the_page() {
     let app = crate::AppInfo {
@@ -218,6 +231,34 @@ fn the_gate_shows_the_page() {
     assert!(frame());
     open();
     assert!(!frame() && !frame());
-    OPEN.store(false, SeqCst);
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let keys = || {
+        let events = vec![
+            key(Key::B, egui::Modifiers::NONE),
+            key(Key::Q, egui::Modifiers::COMMAND),
+        ];
+        let (mut seen, mut after) = (vec![], 0);
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            let read = || ctx.input(|i| [Key::B, Key::Q].map(|k| i.key_pressed(k)));
+            seen.extend(behind(ctx, read));
+            after = ctx.input(|i| i.events.len());
+        });
+        out.textures_delta.clear();
+        (seen, after)
+    };
+    assert_eq!(keys(), (vec![false, true], 2));
+    close();
+    assert_eq!(keys(), (vec![true, true], 2));
     assert!(frame());
 }
