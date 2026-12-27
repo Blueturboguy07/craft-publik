@@ -1,6 +1,6 @@
 [package]
 name = "craft-publik"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -10,16 +10,27 @@ publish = false
 
 [features]
 default = []
-egui = ["dep:egui"]
+# The gate, the AI settings and the page "Report a Bug".
+egui = ["dep:egui", "dep:image", "dep:objc2", "dep:pollster", "dep:rfd"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 0.36 and 0.37: the Craft apps moved to egui 0.37 upstream. The setup flow uses only calls both have.
-egui = { version = ">=0.36, <0.38", optional = true, default-features = false }
+egui = { version = "0.37", optional = true, default-features = false }
+# The screenshots of a bug report. All three are in the Cargo.lock of the Craft apps already.
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
+pollster = { version = "0.4", optional = true }
+rfd = { version = "0.17", optional = true, default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+
+[dev-dependencies]
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+# Only `dock.rs` has an exception: AppKit has no safe call for the Dock menu.
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

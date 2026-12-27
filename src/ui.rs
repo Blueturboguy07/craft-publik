@@ -64,6 +64,7 @@ use crate::client::{Fail, Reply};
 use crate::credential::{self, Credential};
 use crate::gate::{self, GateUi, Passed, Screen};
 use crate::own_key::{self, Service};
+use crate::report::{self, Report};
 use crate::settings::{AiSettings, PROVIDER_OWN, PROVIDER_PUBLIK};
 use crate::{
     AppInfo, Choice, Provider, CTA_ADD_PLAN, CTA_LATER, CTA_SIGN_IN, DISCLOSURE, DISCLOSURE_DATA,
@@ -122,17 +123,38 @@ impl GateUi for SlotUi {
 /// // first thing in the frame, before any UI the app owns:
 /// if !self.gate.ui(ui) { return; }
 /// ```
+///
+/// The gate also draws the page "Report a Bug" (`report`) in place of the app, before and after
+/// the sign-in. The app puts `report::button(ui, 32.0)` at the right end of its top bar and calls
+/// `report::open()` from its Help menu.
 pub struct Gate {
     app: AppInfo,
     slot: Arc<Mutex<Option<Shown>>>,
     rx: Option<Receiver<Passed>>,
     passed: Option<Passed>,
+    report: Report,
+}
+
+/// The page "Report a Bug" of this app.
+fn report_of(app: &AppInfo) -> Report {
+    let slug = app.slug;
+    Report::new(report::App {
+        slug,
+        name: app.name,
+        version: app.version.to_string(),
+        url: crate::api_url(app.endpoints.report),
+        title: app.endpoints.report_title,
+        key: Box::new(move || credential::read(slug).map(|c| c.key)),
+    })
 }
 
 impl Gate {
     /// Starts the gate at once, on a worker thread.
     pub fn new(app: AppInfo) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::dock::install(report::open);
         let mut g = Gate {
+            report: report_of(&app),
             app,
             slot: Arc::new(Mutex::new(None)),
             rx: None,
@@ -161,6 +183,7 @@ impl Gate {
     #[doc(hidden)]
     pub fn for_test(app: AppInfo) -> Self {
         Gate {
+            report: report_of(&app),
             app,
             slot: Arc::new(Mutex::new(None)),
             rx: None,
@@ -194,11 +217,21 @@ impl Gate {
     }
 
     /// Draw the gate into `ui` when it has not passed. Returns true when the host may draw its
-    /// own UI (the gate passed), false when the gate is on screen.
+    /// own UI (the gate passed), false when the gate or the page "Report a Bug" is on screen.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
-        if self.poll() {
+        let passed = self.poll();
+        if self.report.ui(ui) {
+            return false;
+        }
+        if passed {
             return true;
         }
+        let top = if cfg!(target_os = "macos") {
+            36.0
+        } else {
+            16.0
+        };
+        report::corner(ui.ctx(), egui::vec2(16.0, top));
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let shown = self
             .slot

@@ -1,0 +1,848 @@
+//! The bug button and the page "Report a Bug" for an egui app (publik's contract, Dec 27 2026).
+//!
+//! The page is drawn in place of the app, so no key of the page reaches the app's shortcuts. It
+//! sends only what it shows. The report goes out through the system `curl`, as in `craft-publik`:
+//! no TLS crate joins the app, and the install key is never in the arguments of a process.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use egui::{
+    pos2, vec2, Button, Color32, Context, Key, Rect, Response, RichText, Stroke, TextEdit,
+    TextStyle, Ui, Vec2,
+};
+use image::{
+    codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageDecoder, ImageReader,
+};
+
+pub const TITLE: &str = "Report a Bug";
+/// Set to 1, the app starts with the page open (the action of a Linux `.desktop` file).
+pub const OPEN_AT_START: &str = "PUBLIK_REPORT_A_BUG";
+const LEAST: usize = 10;
+const MOST: usize = 4000;
+const PICTURES: usize = 3;
+const LONGEST: u32 = 1600;
+
+/// What the app says about itself.
+pub struct App {
+    /// The slug of the publik listing.
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub version: String,
+    /// `https://publikhq.com/api/report`
+    pub url: String,
+    /// The heading of the page: `Report a Bug`, or the app's translation.
+    pub title: &'static str,
+    /// Reads the publik install key (`pk_…`) of this computer.
+    pub key: Box<dyn Fn() -> Option<String>>,
+}
+
+static OPEN: AtomicBool = AtomicBool::new(false);
+static CTX: OnceLock<Context> = OnceLock::new();
+static DEVICE: OnceLock<String> = OnceLock::new();
+/// The last pages and the last error texts.
+static LOG: Mutex<[Vec<String>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// Opens the page: for a menu, the tray and the Dock. Any thread may call it.
+pub fn open() {
+    OPEN.store(true, SeqCst);
+    if let Some(ctx) = CTX.get() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+}
+
+/// True while the page covers the app. The app's native menu must not run its commands then.
+pub fn is_open() -> bool {
+    OPEN.load(SeqCst)
+}
+
+/// Notes the page that the person sees now. A fixed name of the app, never a name of a document.
+pub fn page(name: &'static str) {
+    note(0, name, 8);
+}
+
+/// Notes an error text that the person saw. Paths, quoted names and tokens are taken out here.
+pub fn message(text: &str) {
+    note(
+        1,
+        &clean(text).split_whitespace().collect::<Vec<_>>().join(" "),
+        5,
+    );
+}
+
+fn note(which: usize, text: &str, most: usize) {
+    let list = &mut LOG.lock().unwrap_or_else(PoisonError::into_inner)[which];
+    let text = cut(text, 160);
+    if !text.is_empty() && list.last() != Some(&text) {
+        list.push(text);
+    }
+    if list.len() > most {
+        list.remove(0);
+    }
+}
+
+/// At most `most` characters, counted as publik's server counts them (UTF-16).
+fn cut(text: &str, most: usize) -> String {
+    let mut n = 0;
+    text.chars()
+        .take_while(|c| {
+            n += c.len_utf16();
+            n <= most
+        })
+        .collect()
+}
+
+/// The endings of files that people have.
+const FILES: [&str; 32] = [
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "png", "jpg",
+    "jpeg", "gif", "webp", "heic", "svg", "psd", "mp3", "wav", "m4a", "flac", "mid", "midi", "mp4",
+    "mov", "mkv", "webm", "zip", "srt", "epub",
+];
+
+/// One word of an error text: a web address loses its `?...`, a mail address and the name of a file go.
+fn bare(word: &str) -> String {
+    let text = word.trim_end();
+    let name = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let rest = &word[name.len()..];
+    if let Some(n) = text.find("://").and_then(|_| text.find(['?', '#'])) {
+        format!("{}{}", &text[..n], &word[text.len()..])
+    } else if name
+        .split_once('@')
+        .is_some_and(|(who, at)| !who.is_empty() && at.contains('.'))
+    {
+        format!("[mail]{rest}")
+    } else if name
+        .rsplit_once('.')
+        .is_some_and(|(_, end)| FILES.contains(&end.to_ascii_lowercase().as_str()))
+    {
+        format!("[file]{rest}")
+    } else {
+        word.into()
+    }
+}
+
+/// An error text without paths, names of files, quoted names, mail addresses and tokens.
+pub fn clean(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let has = |i: usize, s: &str| {
+        s.chars()
+            .enumerate()
+            .all(|(n, x)| c.get(i + n).is_some_and(|y| y.eq_ignore_ascii_case(&x)))
+    };
+    let word = |i: usize| c.get(i).is_some_and(|x| x.is_alphanumeric());
+    let (mut out, mut i) = (String::new(), 0);
+    while i < c.len() {
+        let starts = i == 0 || !word(i - 1);
+        if starts
+            && ["pk_", "pat_", "pbt_", "sk-", "bearer "]
+                .iter()
+                .any(|t| has(i, t))
+        {
+            i += if has(i, "bearer ") { 7 } else { 0 };
+            while i < c.len() && !c[i].is_whitespace() && !"\"'`,;)".contains(c[i]) {
+                i += 1;
+            }
+            out += "[key]";
+        } else if let Some(n) = "\"“".find(c[i]).and_then(|q| {
+            c[i + 1..]
+                .iter()
+                .position(|x| *x == if q == 0 { '"' } else { '”' })
+        }) {
+            i += n + 2;
+            out += "[name]";
+        } else if starts
+            && (has(i, "~/")
+                || has(i, "\\\\")
+                || has(i, "file:")
+                || (c[i] == '/'
+                    && c.get(i + 1)
+                        .is_some_and(|x| *x != '/' && !x.is_whitespace())
+                    && (i == 0 || c[i - 1] != '/'))
+                || (word(i) && (has(i + 1, ":\\") || has(i + 1, ":/")) && !has(i + 1, "://")))
+        {
+            // A folder name can have a space, so a path ends only at ": ", a quote or a line end.
+            i += 2;
+            while i < c.len()
+                && !"\"”`|<>\n".contains(c[i])
+                && !(c[i] == ':' && c.get(i + 1).is_none_or(|x| x.is_whitespace()))
+                && !(c[i] == '\'' && !word(i + 1))
+            {
+                i += 1;
+            }
+            out += "[path]";
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out.split_inclusive(char::is_whitespace).map(bare).collect()
+}
+
+fn command(name: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(name);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
+    c
+}
+
+/// The name and version of the system, and the model of the computer.
+fn device() -> String {
+    let run = |name: &str, args: &[&str]| {
+        let out = command(name)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        String::from_utf8_lossy(&out).trim().to_string()
+    };
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let (os, model) = match std::env::consts::OS {
+        "macos" => (
+            format!("macOS {}", run("sw_vers", &["-productVersion"])),
+            run("sysctl", &["-n", "hw.model"]),
+        ),
+        "windows" => (
+            run("cmd", &["/C", "ver"]).replace("Microsoft ", ""),
+            run(
+                "reg",
+                &[
+                    "query",
+                    "HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS",
+                    "/v",
+                    "SystemProductName",
+                ],
+            )
+            .rsplit("REG_SZ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        ),
+        _ => (
+            read("/etc/os-release")
+                .lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .unwrap_or("Linux")
+                .trim_matches('"')
+                .to_string(),
+            read("/sys/class/dmi/id/product_name").trim().to_string(),
+        ),
+    };
+    if model.is_empty() {
+        os
+    } else {
+        format!("{os}, {model}")
+    }
+}
+
+struct Picture {
+    jpeg: Vec<u8>,
+    small: egui::TextureHandle,
+}
+
+/// The picture as JPEG, at most 1600 px long. The new file has no name, place or camera data.
+fn shrink(path: &Path, ctx: &Context) -> Option<Picture> {
+    let mut file = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let turn = file.orientation().ok()?;
+    let mut p = DynamicImage::from_decoder(file).ok()?;
+    p.apply_orientation(turn);
+    if p.width().max(p.height()) > LONGEST {
+        p = p.resize(LONGEST, LONGEST, FilterType::Triangle);
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&p.to_rgb8())
+        .ok()?;
+    let s = p.thumbnail(240, 180).to_rgba8();
+    let small = egui::ColorImage::from_rgba_unmultiplied(
+        [s.width() as usize, s.height() as usize],
+        s.as_raw(),
+    );
+    Some(Picture {
+        jpeg,
+        small: ctx.load_texture("publik-screenshot", small, Default::default()),
+    })
+}
+
+/// The body of the call, `multipart/form-data`.
+fn form(fields: &[(&str, &str)], pictures: &[Picture], edge: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (name, value) in fields {
+        b.extend(
+            format!(
+                "--{edge}\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .bytes(),
+        );
+    }
+    for (i, p) in pictures.iter().enumerate() {
+        b.extend(format!("--{edge}\r\ncontent-disposition: form-data; name=\"screenshots\"; filename=\"screenshot-{}.jpg\"\r\ncontent-type: image/jpeg\r\n\r\n", i + 1).bytes());
+        b.extend(&p.jpeg);
+        b.extend(b"\r\n");
+    }
+    b.extend(format!("--{edge}--\r\n").bytes());
+    b
+}
+
+/// The key as a private file for `curl -K`.
+fn key_file(key: &str, edge: &str) -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(edge);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    writeln!(
+        o.open(&path).ok()?,
+        "header = \"authorization: Bearer {key}\""
+    )
+    .ok()?;
+    Some(path)
+}
+
+fn post(url: &str, agent: &str, key: Option<&str>, edge: &str, body: &[u8]) -> Result<(), String> {
+    let mut c = command("curl");
+    c.args([
+        "-q",
+        "-sS",
+        "-m",
+        "60",
+        "-A",
+        agent,
+        "-H",
+        "accept: application/json",
+        "-H",
+        "expect:",
+    ]);
+    let file = key
+        .filter(|k| {
+            k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+        })
+        .and_then(|k| key_file(k, edge));
+    if let Some(f) = &file {
+        c.arg("-K").arg(f);
+    }
+    c.args([
+        "-H",
+        &format!("content-type: multipart/form-data; boundary={edge}"),
+        "--data-binary",
+        "@-",
+        url,
+    ]);
+    let out = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut to) = child.stdin.take() {
+                let _ = to.write_all(body); // a curl that stopped says why with its exit code
+            }
+            child.wait_with_output()
+        });
+    if let Some(f) = &file {
+        let _ = std::fs::remove_file(f);
+    }
+    let out = out.map_err(|_| "The program curl does not start on this computer.")?;
+    match out.status.code() {
+        Some(0) => {}
+        Some(2 | 26) if file.is_some() => return post(url, agent, None, edge, body), // the key never stops a report
+        Some(28) => return Err("publik does not answer. Try again in a few minutes.".into()),
+        _ => return Err("publik cannot be reached. Check the internet connection.".into()),
+    }
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    match answer["error"].as_str().filter(|e| e.contains(' ')) {
+        _ if answer["ok"] == true => Ok(()),
+        Some(e) => Err(e.into()),
+        None => Err("publik could not take the report. Try again in a few minutes.".into()),
+    }
+}
+
+#[derive(PartialEq)]
+enum State {
+    Write,
+    Sending,
+    Sent,
+}
+
+enum Done {
+    Picture(Option<Picture>),
+    Sent(Result<(), String>),
+}
+
+/// The page. The text stays in it when the page closes, until it is sent.
+pub struct Report {
+    app: App,
+    text: String,
+    email: String,
+    pictures: Vec<Picture>,
+    state: State,
+    error: String,
+    shown: bool,
+    /// The height of the error and the button.
+    foot: f32,
+    key: Option<String>,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
+}
+
+impl Report {
+    pub fn new(app: App) -> Self {
+        let (tx, rx) = channel();
+        if std::env::var_os(OPEN_AT_START).is_some_and(|v| v == "1") {
+            OPEN.store(true, SeqCst);
+        }
+        Report {
+            app,
+            text: String::new(),
+            email: String::new(),
+            pictures: Vec::new(),
+            state: State::Write,
+            error: String::new(),
+            shown: false,
+            foot: 56.0,
+            key: None,
+            tx,
+            rx,
+        }
+    }
+
+    /// Call it first in each frame. True: the page is on the screen, and the app draws nothing.
+    pub fn ui(&mut self, ui: &mut Ui) -> bool {
+        let ctx = ui.ctx().clone();
+        CTX.get_or_init(|| ctx.clone());
+        while let Ok(done) = self.rx.try_recv() {
+            match done {
+                Done::Picture(Some(p)) if self.pictures.len() < PICTURES => self.pictures.push(p),
+                Done::Picture(Some(_)) => {}
+                Done::Picture(None) => {
+                    self.error = "This picture does not open. Use a PNG, JPEG or WebP file.".into()
+                }
+                Done::Sent(Ok(())) => {
+                    (self.state, self.text, self.pictures) =
+                        (State::Sent, String::new(), Vec::new())
+                }
+                Done::Sent(Err(e)) => {
+                    (self.state, self.error) = (State::Write, format!("{e} Your text stays here."))
+                }
+            }
+        }
+        // The app must see a window that closes: it asks about work that is not saved.
+        if is_open()
+            && (ctx.input(|i| i.viewport().close_requested())
+                || ctx.input_mut(|i| i.consume_key(Default::default(), Key::Escape)))
+        {
+            OPEN.store(false, SeqCst);
+        }
+        let first = is_open() && !self.shown;
+        self.shown = is_open();
+        if first {
+            if self.state == State::Sent {
+                self.state = State::Write;
+            }
+            self.key = (self.app.key)().filter(|k| !k.is_empty());
+            std::thread::spawn(move || {
+                DEVICE.get_or_init(device);
+                ctx.request_repaint();
+            });
+        }
+        if self.shown {
+            self.draw(ui, first);
+        }
+        self.shown
+    }
+
+    /// The lines below "Also sent:".
+    fn details(&self, ctx: &Context) -> String {
+        let (size, log) = (
+            ctx.content_rect().size(),
+            LOG.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        let device = DEVICE.get().map_or(std::env::consts::OS, String::as_str);
+        let mut lines = vec![format!(
+            "{} {} on {device}, {:.0} x {:.0}",
+            self.app.name, self.app.version, size.x, size.y
+        )];
+        for (name, list, between) in [("Pages", &log[0], " > "), ("Messages", &log[1], " | ")] {
+            if !list.is_empty() {
+                lines.push(format!("{name}: {}", list.join(between)));
+            }
+        }
+        cut(&lines.join("\n"), 950)
+    }
+
+    fn draw(&mut self, ui: &mut Ui, first: bool) {
+        let (bg, fg) = look(ui);
+        let page = ui.max_rect();
+        ui.painter().rect_filled(ui.ctx().content_rect(), 0.0, bg);
+        let wide = (page.width() - 32.0).min(560.0);
+        let top = if cfg!(target_os = "macos") {
+            36.0
+        } else {
+            16.0
+        }; // the title bar of a Mac lies over the page
+        let column = Rect::from_min_max(
+            pos2(page.center().x - wide / 2.0, page.top() + top),
+            pos2(page.center().x + wide / 2.0, page.bottom() - 8.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            let edge = egui::Margin::symmetric(4, 0); // room for the ring of the keyboard
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                if ring(ui, Button::new("Close"), fg).clicked() {
+                    OPEN.store(false, SeqCst);
+                }
+                ui.heading(self.app.title);
+            });
+            ui.add_space(6.0);
+            if self.state == State::Sent {
+                egui::Frame::new().inner_margin(edge).show(ui, |ui| {
+                    ui.heading("Report sent");
+                    ui.label(format!(
+                        "Thank you. It is now with the people who build {}.",
+                        self.app.name
+                    ));
+                    ui.add_space(8.0);
+                    if ring(ui, main("Done", bg, fg), fg).clicked() {
+                        OPEN.store(false, SeqCst);
+                    }
+                });
+                return;
+            }
+            let details = self.details(ui.ctx());
+            // The error and the button stay in sight in a small window: the fields scroll above them.
+            let high = (ui.available_height() - self.foot).max(60.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .max_height(high)
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(edge)
+                        .show(ui, |ui| self.fields(ui, fg, first, &details));
+                });
+            let foot = egui::Frame::new()
+                .inner_margin(edge)
+                .show(ui, |ui| {
+                    if !self.error.is_empty() {
+                        ui.label(&self.error);
+                    }
+                    let free = self.state == State::Write;
+                    let ready = free && self.text.trim().chars().count() >= LEAST;
+                    let label = if free { "Send Report" } else { "Sending..." };
+                    if ui
+                        .add_enabled_ui(ready, |ui| ring(ui, main(label, bg, fg), fg))
+                        .inner
+                        .clicked()
+                    {
+                        self.send(ui.ctx(), &details);
+                    }
+                })
+                .response
+                .rect
+                .height()
+                + 16.0;
+            if (foot - self.foot).abs() > 1.0 {
+                self.foot = foot;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    fn fields(&mut self, ui: &mut Ui, fg: Color32, first: bool, details: &str) {
+        ui.add_enabled_ui(self.state == State::Write, |ui| {
+            let name = ui.label("What went wrong?").id;
+            let hint = "What did you do? What happened? What did you expect?";
+            let field = ui
+                .add(
+                    TextEdit::multiline(&mut self.text)
+                        .hint_text(hint)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(10.0, 8.0)),
+                )
+                .labelled_by(name);
+            if field.changed() {
+                self.text = cut(&self.text, MOST);
+                self.error.clear();
+            }
+            if first {
+                field.request_focus();
+            }
+            ui.add_space(8.0);
+            ui.label("Screenshots (optional)");
+            ui.horizontal_wrapped(|ui| {
+                let mut gone = None;
+                for (i, p) in self.pictures.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(120.0);
+                        ui.add(
+                            egui::Image::new(&p.small)
+                                .max_size(vec2(120.0, 90.0))
+                                .alt_text(format!("Screenshot {}", i + 1)),
+                        );
+                        let remove = ring(ui, Button::new("Remove"), fg);
+                        remove.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("Remove Screenshot {}", i + 1),
+                            )
+                        });
+                        if remove.clicked() {
+                            gone = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = gone {
+                    self.pictures.remove(i);
+                }
+                if self.pictures.len() < PICTURES
+                    && ring(ui, Button::new("Add Screenshot"), fg).clicked()
+                {
+                    self.pick(ui.ctx());
+                }
+            });
+            ui.add_space(8.0);
+            let name = ui.label("Email (optional)").id;
+            let field = ui
+                .add(
+                    TextEdit::singleline(&mut self.email)
+                        .hint_text("We write to you when it is fixed")
+                        .char_limit(320)
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(10.0, 8.0)),
+                )
+                .labelled_by(name);
+            if field.gained_focus() {
+                field.scroll_to_me(None);
+            }
+        });
+        ui.add_space(8.0);
+        ui.small("Also sent:");
+        ui.small(details);
+        if self.key.is_some() {
+            ui.small("The publik account of this app, so that we can answer you.");
+        }
+    }
+
+    /// The system's file dialog. It must start on the main thread (macOS); the answer comes on its own thread.
+    fn pick(&self, ctx: &Context) {
+        let answer = rfd::AsyncFileDialog::new()
+            .add_filter("PNG, JPEG, WebP", &["png", "jpg", "jpeg", "webp"])
+            .pick_files();
+        self.add(ctx, || {
+            pollster::block_on(answer)
+                .into_iter()
+                .flatten()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+    }
+
+    /// Adds pictures in a thread. For the file dialog, and for an app with its own way to choose.
+    pub fn add(&self, ctx: &Context, files: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for f in files().iter().take(PICTURES) {
+                let _ = tx.send(Done::Picture(shrink(f, &ctx)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn send(&mut self, ctx: &Context, details: &str) {
+        self.state = State::Sending;
+        self.error.clear();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let edge = format!("publik-{:x}-{stamp:x}", std::process::id());
+        let description = format!("{}\n\n{details}", self.text.trim());
+        let mut fields = vec![
+            ("appSlug", self.app.slug),
+            ("surface", "in_app"),
+            ("appVersion", &self.app.version),
+            ("platform", std::env::consts::OS),
+            ("description", &description),
+        ];
+        if !self.email.trim().is_empty() {
+            fields.push(("email", self.email.trim()));
+        }
+        let body = form(&fields, &self.pictures, &edge);
+        // publik reads the platform from the name of the client.
+        let system = match std::env::consts::OS {
+            "macos" => "Macintosh",
+            "windows" => "Windows",
+            _ => "Linux",
+        };
+        let agent = format!("{}/{} ({system})", self.app.name, self.app.version);
+        let (url, key, tx, ctx) = (
+            self.app.url.clone(),
+            self.key.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Sent(post(&url, &agent, key.as_deref(), &edge, &body)));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// The app's own surface and text colors. Some apps have a text color that is near the surface.
+fn colors(v: &egui::Visuals) -> (Color32, Color32) {
+    let (bg, fg) = (v.panel_fill.to_opaque(), v.text_color());
+    let (dark, near) = (
+        bg.intensity() < 0.5,
+        (bg.intensity() - fg.intensity()).abs() < 0.55,
+    );
+    (
+        bg,
+        if !near {
+            fg
+        } else if dark {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        },
+    )
+}
+
+/// Sizes and colors of the page, all made from the app's two colors.
+fn look(ui: &mut Ui) -> (Color32, Color32) {
+    let (bg, fg) = colors(ui.visuals());
+    let s = ui.style_mut();
+    s.text_styles = [
+        (TextStyle::Heading, 22.0),
+        (TextStyle::Body, 15.0),
+        (TextStyle::Button, 15.0),
+        (TextStyle::Small, 13.0),
+        (TextStyle::Monospace, 14.0),
+    ]
+    .map(|(name, size)| (name, egui::FontId::proportional(size)))
+    .into();
+    (
+        s.spacing.item_spacing,
+        s.spacing.button_padding,
+        s.spacing.interact_size.y,
+    ) = (vec2(8.0, 6.0), vec2(14.0, 6.0), 32.0);
+    let v = &mut s.visuals;
+    (
+        v.override_text_color,
+        v.weak_text_color,
+        v.text_edit_bg_color,
+    ) = (
+        Some(fg),
+        Some(bg.lerp_to_gamma(fg, 0.75)),
+        Some(bg.lerp_to_gamma(fg, 0.05)),
+    );
+    let w = &mut v.widgets;
+    for (w, fill, line) in [
+        (&mut w.inactive, 0.08, 0.45),
+        (&mut w.hovered, 0.16, 0.6),
+        (&mut w.active, 0.22, 1.0),
+    ] {
+        (w.weak_bg_fill, w.bg_fill, w.expansion) =
+            (bg.lerp_to_gamma(fg, fill), bg.lerp_to_gamma(fg, fill), 0.0);
+        (w.bg_stroke, w.corner_radius) = (Stroke::new(1.0, bg.lerp_to_gamma(fg, line)), 8.into());
+    }
+    (bg, fg)
+}
+
+fn main(text: &str, bg: Color32, fg: Color32) -> Button<'static> {
+    Button::new(RichText::new(text).color(bg).strong())
+        .fill(fg)
+        .min_size(vec2(0.0, 40.0))
+}
+
+/// A button that shows a ring when the keyboard is on it.
+fn ring(ui: &mut Ui, button: Button<'_>, fg: Color32) -> Response {
+    let r = ui.add(button);
+    if r.has_focus() {
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+        ui.painter().rect_stroke(
+            r.rect.expand(2.0),
+            10.0,
+            Stroke::new(2.0, fg),
+            egui::StrokeKind::Outside,
+        );
+    }
+    r
+}
+
+/// The round button with the bug. In a bar: `button(ui, 32.0)`.
+pub fn button(ui: &mut Ui, size: f32) -> Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, TITLE));
+    let (bg, fg) = colors(ui.visuals());
+    let (over, focus) = (r.hovered() || r.is_pointer_button_down_on(), r.has_focus());
+    let p = ui.painter();
+    let line = if focus {
+        Stroke::new(2.0, fg)
+    } else {
+        Stroke::new(1.0, bg.lerp_to_gamma(fg, 0.3))
+    };
+    p.circle(
+        rect.center(),
+        size / 2.0 - 1.0,
+        bg.lerp_to_gamma(fg, if over { 0.18 } else { 0.07 }),
+        line,
+    );
+    // The bug on a field of 24 x 24, drawn 20 px large (smaller in a low bar).
+    let k = (size - 12.0).clamp(12.0, 20.0) / 24.0;
+    let at = |x: f32, y: f32| rect.center() + vec2(x - 12.0, y - 13.0) * k;
+    let ink = Stroke::new(1.8 * k.max(0.7), fg);
+    p.rect_stroke(
+        Rect::from_min_max(at(8.0, 8.0), at(16.0, 20.0)),
+        4.0 * k,
+        ink,
+        egui::StrokeKind::Middle,
+    );
+    let head = (0..=8)
+        .map(|i| (i as f32 * std::f32::consts::PI / 8.0).sin_cos())
+        .map(|(s, c)| at(12.0 - 2.6 * c, 8.0 - 2.6 * s));
+    p.line(head.collect(), ink);
+    for (a, b, c, d) in [
+        (12.0, 12.0, 12.0, 20.0),
+        (8.0, 14.0, 3.5, 14.0),
+        (16.0, 14.0, 20.5, 14.0),
+        (8.3, 10.8, 5.0, 8.5),
+        (15.7, 10.8, 19.0, 8.5),
+        (8.5, 17.8, 5.5, 20.0),
+        (15.5, 17.8, 18.5, 20.0),
+    ] {
+        p.line_segment([at(a, b), at(c, d)], ink);
+    }
+    if r.clicked() {
+        open();
+    }
+    r.on_hover_text(TITLE)
+}
+
+/// The button at the top right of the window, for a page with no bar. `free` is the distance from
+/// the right edge and from the top. Dialogs and menus lie over it.
+pub fn corner(ctx: &Context, free: Vec2) {
+    egui::Area::new(egui::Id::unique("publik-report"))
+        .order(egui::Order::Background)
+        .anchor(egui::Align2::RIGHT_TOP, vec2(-free.x, free.y))
+        .show(ctx, |ui| button(ui, 36.0));
+}
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+#[allow(clippy::unwrap_used)]
+mod tests;
