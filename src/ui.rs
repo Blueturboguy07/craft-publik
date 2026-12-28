@@ -132,7 +132,7 @@ pub struct Gate {
     app: AppInfo,
     slot: Arc<Mutex<Option<Shown>>>,
     rx: Option<Receiver<Passed>>,
-    passed: Option<Passed>,
+    pub(crate) passed: Option<Passed>,
     report: Report,
 }
 
@@ -232,6 +232,11 @@ impl Gate {
         } else {
             16.0
         };
+        if !ui.visuals().dark_mode {
+            // The app draws nothing yet, and the window's own clear color is near black.
+            let bg = report::colors(ui.visuals()).0;
+            ui.painter().rect_filled(ui.ctx().content_rect(), 0.0, bg);
+        }
         report::corner(ui.ctx(), egui::vec2(16.0, top));
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let shown = self

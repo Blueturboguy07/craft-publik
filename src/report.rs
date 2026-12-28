@@ -884,7 +884,7 @@ impl Report {
 }
 
 /// The app's own surface and text colors. Some apps have a text color that is near the surface.
-fn colors(v: &egui::Visuals) -> (Color32, Color32) {
+pub(crate) fn colors(v: &egui::Visuals) -> (Color32, Color32) {
     let (bg, fg) = (v.panel_fill.to_opaque(), v.text_color());
     let (dark, near) = (
         bg.intensity() < 0.5,

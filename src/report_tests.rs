@@ -310,4 +310,22 @@ fn the_gate_shows_the_page() {
     close();
     assert_eq!(keys(), (vec![true, true], 2));
     assert!(frame());
+
+    // Before the sign-in: the page behind the card has the app's own surface in light mode. In dark
+    // mode the window stays as it is. (Here, because a second test would see the open page.)
+    gate.passed = None;
+    for (theme, filled) in [(egui::Theme::Light, true), (egui::Theme::Dark, false)] {
+        let ctx = Context::default();
+        ctx.set_theme(theme);
+        let mut out = ctx.run_ui(Default::default(), |ui| assert!(!gate.ui(ui)));
+        out.textures_delta.clear();
+        let (window, bg) = (ctx.content_rect(), theme.default_visuals().panel_fill);
+        let page =
+            |s: &egui::Shape| matches!(s, egui::Shape::Rect(r) if r.fill == bg && r.rect == window);
+        assert_eq!(
+            out.shapes.iter().any(|s| page(&s.shape)),
+            filled,
+            "{theme:?}"
+        );
+    }
 }
