@@ -31,6 +31,10 @@ const STEP_TITLE: &str = "Found a bug? Have an idea?";
 const ANSWER: &str = "We will respond to you within 24 hours";
 /// The app is quiet for this long before the step comes, in seconds.
 const CALM: f64 = 1.0;
+/// The same after a key: a person who writes stops to think.
+const CALM_KEY: f64 = 5.0;
+/// A person did not see the step before this time, in seconds: no key and no click closes it.
+const UNSEEN: f64 = 0.6;
 
 /// What the app says about itself.
 pub struct App {
@@ -579,10 +583,11 @@ enum State {
 /// The step "Found a bug? Have an idea?".
 enum Step {
     Off,
-    /// Waits for a quiet app: since when, and how often the app drew itself with no input.
-    Wait(f64, u32),
-    /// The button that has the keyboard (`Got It` first), and the part of the app that had it before.
-    Shown(bool, Option<Id>),
+    /// Waits for a quiet app: until when, and how often the app drew itself with no input.
+    Wait(Option<f64>, u32),
+    /// The button that has the keyboard (`Got It` first), the part of the app that had it before,
+    /// and since when the person can see the step.
+    Shown(bool, Option<Id>, f64),
 }
 
 /// The app shows its main page and nothing else: no dialog, menu or window lies where the step
@@ -608,6 +613,29 @@ fn quiet(ctx: &Context) -> bool {
         && [(0.0, 0.0), (-x, -y), (x, -y), (-x, y), (x, y)]
             .into_iter()
             .all(free)
+}
+
+/// A key that a person pressed, not the end of the press.
+fn typed(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_)
+    )
+}
+
+/// A text in lines of about the same length: no word stands alone on the last line.
+fn balanced(ui: &mut Ui, text: impl Into<RichText>) {
+    let text = egui::WidgetText::from(text.into());
+    let lines = |wide| {
+        let (text, wrap) = (text.clone(), Some(egui::TextWrapMode::Wrap));
+        text.into_galley(ui, wrap, wide, TextStyle::Body).rows.len()
+    };
+    let (mut wide, least) = (ui.available_width(), ui.available_width() / 2.0);
+    let count = lines(wide);
+    while wide > least && lines(wide - 8.0) == count {
+        wide -= 8.0;
+    }
+    ui.allocate_ui(vec2(wide, 0.0), |ui| ui.label(text));
 }
 
 enum Done {
@@ -640,11 +668,7 @@ impl Report {
         }
         let new = app.seen.as_ref().is_some_and(|f| !f.exists());
         Report {
-            step: if new {
-                Step::Wait(f64::MAX, 0)
-            } else {
-                Step::Off
-            },
+            step: if new { Step::Wait(None, 0) } else { Step::Off },
             app,
             text: String::new(),
             email: String::new(),
@@ -699,8 +723,8 @@ impl Report {
             });
         }
         if self.shown {
-            if let Step::Wait(since, _) = &mut self.step {
-                *since = f64::MAX; // the app is not quiet: it waits again when the page closes
+            if let Step::Wait(until, _) = &mut self.step {
+                *until = None; // the app is not quiet: it waits again when the page closes
             }
             self.draw(ui, first);
         }
@@ -711,20 +735,26 @@ impl Report {
     /// sign-in, before the app draws. It waits until the app is quiet, and lies over the app.
     pub fn step(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
-        if let Step::Wait(since, drawn) = self.step {
+        if let Step::Wait(until, drawn) = self.step {
             // An app that draws itself again and again plays, records or exports something.
             let drawn = drawn + u32::from(ctx.input(|i| i.events.is_empty()));
-            let still = quiet(ctx) && since <= now && drawn <= 8;
-            let (since, drawn) = if still { (since, drawn) } else { (now, 0) };
-            if now - since < CALM {
-                self.step = Step::Wait(since, drawn);
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(CALM + since - now));
+            let (until, drawn) = match until {
+                Some(until) if quiet(ctx) && drawn <= 8 => (until, drawn),
+                _ => {
+                    let typed = ctx.input(|i| i.events.iter().any(typed));
+                    let calm = if typed { CALM_KEY } else { CALM };
+                    (until.unwrap_or(0.0).max(now + calm), 0)
+                }
+            };
+            if now < until {
+                self.step = Step::Wait(Some(until), drawn);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
                 return;
             }
             STEP.store(true, SeqCst);
-            self.step = Step::Shown(true, ctx.memory(|m| m.focused()));
+            self.step = Step::Shown(true, ctx.memory(|m| m.focused()), now);
         }
-        let Step::Shown(got_it, before) = self.step else {
+        let Step::Shown(got_it, before, since) = self.step else {
             return;
         };
         // The window closes, or the app must ask something now.
@@ -737,9 +767,26 @@ impl Report {
         if ctx.memory(|m| m.top_modal_layer().is_some_and(|l| l.id != id)) {
             // A dialog of the app came: the step waits again.
             STEP.store(false, SeqCst);
-            self.step = Step::Wait(now, 0);
+            self.step = Step::Wait(None, 0);
             return;
         }
+        // The person still writes, or the window comes back with this click.
+        let away = |e: &Event| match e {
+            Event::Text(text) => text != " ",
+            Event::WindowFocused(front) => *front,
+            _ => false,
+        };
+        let since = if ctx.input(|i| i.events.iter().any(away)) {
+            now
+        } else {
+            since
+        };
+        let unseen = now - since < UNSEEN;
+        // A key that is down since before the step is not for the step at any time.
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, Event::Key { repeat, .. } if unseen || *repeat));
+        });
         let turn = ctx.input_mut(|i| {
             [Key::Tab, Key::ArrowLeft, Key::ArrowRight]
                 .iter()
@@ -752,13 +799,13 @@ impl Report {
                 == 1
         });
         let got_it = got_it != turn;
-        self.step = Step::Shown(got_it, before);
+        self.step = Step::Shown(got_it, before, since);
         let card = egui::Modal::new(id)
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.card(ui, got_it));
         let closed = card.should_close();
         let (feedback, ok) = card.inner;
-        if closed || feedback || ok {
+        if !unseen && (closed || feedback || ok) {
             if let Some(file) = &self.app.seen {
                 let _ = file.parent().map(std::fs::create_dir_all);
                 let _ = std::fs::write(file, "seen\n"); // not possible: the step comes at the next start
@@ -804,14 +851,15 @@ impl Report {
                     ui.add_space(gap);
                     ui.heading(RichText::new(STEP_TITLE).strong());
                     ui.add_space(gap);
-                    ui.label(format!(
+                    let text = format!(
                         "Press this button at the top right at any time. Tell us what is broken, \
                          what you miss, or what you think of {}.",
                         self.app.name
-                    ));
+                    );
+                    balanced(ui, text);
                     ui.add_space(gap / 2.0);
                     let answer = "Leave your email, and we will respond to you within 24 hours.";
-                    ui.label(RichText::new(answer).strong());
+                    balanced(ui, RichText::new(answer).strong());
                     ui.add_space(2.0 * gap);
                     ui.horizontal(|ui| {
                         let size = vec2((wide - ui.spacing().item_spacing.x) / 2.0, 40.0);

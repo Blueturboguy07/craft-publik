@@ -374,17 +374,24 @@ impl Start {
         out.shapes.iter().filter_map(text).collect()
     }
 
-    /// Two seconds of an app that rests: it draws itself four times. True: the step is there.
-    fn rest(&mut self, app: impl Fn(&Context)) -> bool {
+    /// Two seconds of an app that rests: it draws itself four times. True: the step came now.
+    fn comes(&mut self, app: impl Fn(&Context)) -> bool {
         (0..4).any(|_| {
             self.time += 0.45;
             find(&self.frame(vec![], &app), STEP_TITLE).is_some()
         })
     }
 
+    /// The same, and the person looks at the step.
+    fn rest(&mut self, app: impl Fn(&Context)) -> bool {
+        let there = self.comes(app);
+        self.time += 0.6;
+        there
+    }
+
     fn press(&mut self, k: Key) -> Vec<(String, egui::Pos2)> {
         self.frame(vec![key(k, Modifiers::NONE)], |_| {});
-        self.frame(vec![], |_| {})
+        self.frame(vec![up(k)], |_| {})
     }
 }
 
@@ -402,6 +409,16 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
     }
 }
 
+fn up(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 fn click(pos: egui::Pos2) -> Vec<Event> {
     let button = |pressed| Event::PointerButton {
         pos,
@@ -412,13 +429,10 @@ fn click(pos: egui::Pos2) -> Vec<Event> {
     vec![Event::PointerMoved(pos), button(true), button(false)]
 }
 
-/// The step comes one time for each install, on a quiet main page after the sign-in.
-#[test]
-fn the_step_shows_the_button_one_time() {
-    let _one = SCREEN.lock();
-    let dir = std::env::temp_dir().join(format!("publik-step-test-{}", std::process::id()));
+/// A new install: its folder, the mark of the step, and the app.
+fn install(test: &str) -> (PathBuf, PathBuf, crate::AppInfo) {
+    let dir = std::env::temp_dir().join(format!("publik-step-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mark = dir.join("myapp-feedback-step");
     let app = crate::AppInfo {
         slug: "myapp",
         name: "MyApp",
@@ -429,6 +443,14 @@ fn the_step_shows_the_button_one_time() {
         dialects: &[],
         config_dir: Some(dir.clone()),
     };
+    (dir.clone(), dir.join("myapp-feedback-step"), app)
+}
+
+/// The step comes one time for each install, on a quiet main page after the sign-in.
+#[test]
+fn the_step_shows_the_button_one_time() {
+    let _one = SCREEN.lock();
+    let (dir, mark, app) = install("test");
     let nothing = |_: &Context| {};
 
     // Not on the sign-in page, not in a test of an app, not over a dialog, a window or a menu, and
@@ -478,6 +500,7 @@ fn the_step_shows_the_button_one_time() {
         assert!(find(&texts, text).is_some(), "{text}");
     }
     assert!(!mark.exists());
+    start.time += 0.6;
     start.press(Key::Escape);
     assert!(mark.exists() && !is_open() && !start.rest(nothing));
     assert!(!Start::new(&app).rest(nothing), "the second start");
@@ -544,5 +567,108 @@ fn the_step_shows_the_button_one_time() {
     assert!(start.rest(nothing));
     start.press(Key::Enter);
     assert!(!is_open() && !start.rest(nothing));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A person who writes or clicks when the step comes did not see it yet: the step waits for 5
+/// quiet seconds after a key, and its first 0.6 seconds take no key and no click.
+#[test]
+fn the_step_leaves_a_person_who_writes_alone() {
+    let _one = SCREEN.lock();
+    let (dir, mark, app) = install("typing");
+    let nothing = |_: &Context| {};
+    let letter = |l: &str| {
+        vec![
+            key(Key::A, Modifiers::NONE),
+            Event::Text(l.into()),
+            up(Key::A),
+        ]
+    };
+
+    let mut start = Start::new(&app);
+    for pause in 1..4 {
+        start.frame(letter("a"), nothing);
+        assert!(!start.comes(nothing), "2 seconds after letter {pause}");
+    }
+    start.frame(vec![Event::MouseMoved(vec2(1.0, 0.0))], nothing);
+    assert!(!start.comes(nothing), "4 seconds after the last letter");
+    assert!(start.comes(nothing), "6 seconds after the last letter");
+
+    let got_it = find(&start.frame(vec![], nothing), "Got It").unwrap();
+    let press = |k| vec![key(k, Modifiers::NONE), up(k)];
+    let back = |at| [vec![Event::WindowFocused(true)], click(at)].concat();
+    let outside = pos2(4.0, 200.0);
+    for (way, events) in [
+        ("Enter", press(Key::Enter)),
+        ("space", press(Key::Space)),
+        ("Escape", press(Key::Escape)),
+        ("Got It", click(got_it)),
+        ("outside", click(outside)),
+        ("a click that brings the window back", back(outside)),
+    ] {
+        let mut start = Start::new(&app);
+        assert!(start.comes(nothing), "{way}");
+        if way.starts_with("a click") {
+            start.time += 5.0;
+        }
+        start.frame(events, nothing);
+        start.frame(vec![], nothing);
+        assert!(is_open() && !mark.exists(), "{way} closes the step unread");
+        // A letter: the person still writes, and does not look at the step.
+        start.time += 0.6;
+        start.frame(letter("b"), nothing);
+        start.time += 0.3;
+        start.press(Key::Enter);
+        assert!(is_open() && !mark.exists(), "{way}, and still writing");
+        // A key that stays down from before is not for the step.
+        start.frame(vec![key(Key::Enter, Modifiers::NONE)], nothing);
+        for _ in 0..3 {
+            start.time += 0.6;
+            start.frame(vec![key(Key::Enter, Modifiers::NONE)], nothing);
+        }
+        assert!(is_open() && !mark.exists(), "{way}, and Enter stays down");
+        start.frame(vec![up(Key::Enter)], nothing);
+        start.press(Key::Enter);
+        assert!(!is_open() && mark.exists(), "{way}, then Enter");
+        std::fs::remove_file(&mark).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// No word of the card stands alone on the last line. The width takes the place of the other fonts
+/// of the apps.
+#[test]
+fn the_lines_of_the_step_have_about_the_same_length() {
+    let _one = SCREEN.lock();
+    let (dir, _, app) = install("lines");
+    for (name, width) in ["PDFCraft", "PhotoCraft", "Craft Launcher"]
+        .into_iter()
+        .flat_map(|name| (36..50).map(move |w| (name, w as f32 * 10.0)))
+    {
+        let mut start = Start::new(&app);
+        start.gate.report.app.name = name;
+        assert!(start.rest(|_| {}));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 480.0))),
+            ..Default::default()
+        };
+        let mut out = start
+            .ctx
+            .run_ui(input, |ui| start.gate.report.step(ui.ctx()));
+        out.textures_delta.clear();
+        for shape in &out.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let lines = text.galley.rows.iter().map(|r| r.rect().width());
+            let (last, most) = (lines.clone().next_back(), lines.fold(0.0, f32::max));
+            assert!(
+                last > Some(most / 2.0),
+                "{name}, {width}: {last:?} of {most} in {}",
+                text.galley.text()
+            );
+        }
+        close();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
