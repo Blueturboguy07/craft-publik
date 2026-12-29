@@ -2,6 +2,9 @@
 use super::*;
 use std::io::Read;
 
+/// The page and the step are on one screen: their tests run one after the other.
+static SCREEN: Mutex<()> = Mutex::new(());
+
 /// Takes one report and gives `answer`. Gives back the whole request.
 fn server(code: &str, answer: &str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -259,6 +262,7 @@ fn a_failure_is_one_plain_sentence() {
 /// app that has its shortcuts in `logic` does not see the keys of the page.
 #[test]
 fn the_gate_shows_the_page() {
+    let _one = SCREEN.lock();
     let app = crate::AppInfo {
         slug: "myapp",
         name: "MyApp",
@@ -328,4 +332,209 @@ fn the_gate_shows_the_page() {
             "{theme:?}"
         );
     }
+}
+
+/// One start of an app: its frames have a clock, and the texts on the screen come back.
+struct Start {
+    gate: crate::ui::Gate,
+    ctx: Context,
+    time: f64,
+}
+
+impl Start {
+    fn new(app: &crate::AppInfo) -> Self {
+        let mut gate = crate::ui::Gate::for_test(app.clone());
+        gate.report = crate::ui::report_of(app, true);
+        let (ctx, time) = (Context::default(), 0.0);
+        Start { gate, ctx, time }
+    }
+
+    /// One frame. `app` draws the app, when the gate lets it.
+    fn frame(&mut self, events: Vec<Event>, app: impl Fn(&Context)) -> Vec<(String, egui::Pos2)> {
+        self.time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 360.0))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut out = self.ctx.run_ui(input, |ui| {
+            if self.gate.ui(ui) {
+                app(ui.ctx());
+            }
+        });
+        out.textures_delta.clear();
+        let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text().to_string(),
+                t.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        };
+        out.shapes.iter().filter_map(text).collect()
+    }
+
+    /// Two seconds of an app that rests: it draws itself four times. True: the step is there.
+    fn rest(&mut self, app: impl Fn(&Context)) -> bool {
+        (0..4).any(|_| {
+            self.time += 0.45;
+            find(&self.frame(vec![], &app), STEP_TITLE).is_some()
+        })
+    }
+
+    fn press(&mut self, k: Key) -> Vec<(String, egui::Pos2)> {
+        self.frame(vec![key(k, Modifiers::NONE)], |_| {});
+        self.frame(vec![], |_| {})
+    }
+}
+
+fn find(texts: &[(String, egui::Pos2)], text: &str) -> Option<egui::Pos2> {
+    texts.iter().find(|t| t.0 == text).map(|t| t.1)
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn click(pos: egui::Pos2) -> Vec<Event> {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    vec![Event::PointerMoved(pos), button(true), button(false)]
+}
+
+/// The step comes one time for each install, on a quiet main page after the sign-in.
+#[test]
+fn the_step_shows_the_button_one_time() {
+    let _one = SCREEN.lock();
+    let dir = std::env::temp_dir().join(format!("publik-step-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = dir.join("myapp-feedback-step");
+    let app = crate::AppInfo {
+        slug: "myapp",
+        name: "MyApp",
+        version: "1.0",
+        app_token: "",
+        uses_ai: false,
+        endpoints: crate::Endpoints::DEFAULT,
+        dialects: &[],
+        config_dir: Some(dir.clone()),
+    };
+    let nothing = |_: &Context| {};
+
+    // Not on the sign-in page, not in a test of an app, not over a dialog, a window or a menu, and
+    // not while the app draws itself all the time (a playback, an export).
+    let mut start = Start::new(&app);
+    let passed = start.gate.passed.take();
+    assert!(!start.rest(nothing));
+    start.gate.passed = passed;
+    let mut test = Start::new(&app);
+    test.gate = crate::ui::Gate::for_test(app.clone());
+    assert!(!test.rest(nothing));
+    assert!(!start.rest(|ctx| {
+        egui::Modal::new(Id::unique("dialog")).show(ctx, |ui| ui.label("Save?"));
+    }));
+    assert!(!start.rest(|ctx| {
+        let window =
+            egui::Window::new("New Document").anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0));
+        window.show(ctx, |ui| ui.label("Width"));
+    }));
+    assert!((0..100).all(|_| find(&start.frame(vec![], nothing), STEP_TITLE).is_none()));
+    assert!(!is_open() && !mark.exists());
+
+    // The app gets no key while the step is there. Escape closes the step.
+    // A screen reader gets a dialog with a name.
+    start.ctx.enable_accesskit();
+    assert!(start.rest(nothing) && is_open());
+    let mut out = start
+        .ctx
+        .run_ui(Default::default(), |ui| start.gate.report.step(ui.ctx()));
+    out.textures_delta.clear();
+    let tree = out.platform_output.accesskit_update.unwrap();
+    let (_, dialog) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Dialog)
+        .unwrap();
+    assert_eq!(dialog.label(), Some(STEP_TITLE));
+    let keys = vec![key(Key::B, Modifiers::NONE), Event::Text("b".into())];
+    let texts = start.frame(keys, |ctx| {
+        assert!(ctx.input(|i| i.events.is_empty() && !i.key_pressed(Key::B)));
+    });
+    let words = "Press this button at the top right at any time. Tell us what is broken, what you miss, or what you think of MyApp.";
+    for text in [
+        words,
+        "Leave your email, and we will respond to you within 24 hours.",
+    ] {
+        assert!(find(&texts, text).is_some(), "{text}");
+    }
+    assert!(!mark.exists());
+    start.press(Key::Escape);
+    assert!(mark.exists() && !is_open() && !start.rest(nothing));
+    assert!(!Start::new(&app).rest(nothing), "the second start");
+
+    // An older install has settings and no mark. Enter is `Got It`, also with the mouse, and a
+    // click outside the card does the same.
+    std::fs::write(
+        dir.join("ai.json"),
+        r#"{"provider":"publik","setup_done":true}"#,
+    )
+    .unwrap();
+    for way in ["Enter", "Got It", "outside"] {
+        std::fs::remove_file(&mark).unwrap();
+        let mut start = Start::new(&app);
+        assert!(start.rest(nothing), "{way}");
+        let texts = start.frame(vec![], nothing);
+        match way {
+            "Enter" => start.press(Key::Enter),
+            "Got It" => start.frame(click(find(&texts, way).unwrap()), nothing),
+            _ => start.frame(click(pos2(4.0, 200.0)), nothing),
+        };
+        assert!(mark.exists() && !is_open() && !start.rest(nothing), "{way}");
+    }
+
+    // Tab goes to `Send Feedback` and back. It opens the page.
+    std::fs::remove_file(&mark).unwrap();
+    let mut start = Start::new(&app);
+    assert!(start.rest(nothing));
+    for _ in 0..3 {
+        start.press(Key::Tab);
+    }
+    let page = start.press(Key::Enter);
+    assert!(mark.exists() && page_open());
+    assert!(find(&page, "What went wrong, or what is your idea?").is_some());
+    assert!(find(&page, STEP_TITLE).is_none());
+    for (mail, promise) in [("", false), ("a@example.com", true)] {
+        start.gate.report.email = mail.into();
+        start.gate.report.state = State::Sent;
+        let texts = start.frame(vec![], nothing);
+        assert!(find(&texts, "Report sent").is_some());
+        let line = "We will respond to you within 24 hours.";
+        assert_eq!(find(&texts, line).is_some(), promise);
+    }
+    close();
+
+    // The app asks about work that is not saved: the step goes away, and comes at the next start.
+    std::fs::remove_file(&mark).unwrap();
+    let mut start = Start::new(&app);
+    assert!(start.rest(nothing));
+    close();
+    assert!(!start.rest(nothing) && !mark.exists());
+    // The mark cannot be written: one time for each start.
+    let no_folder = Some(dir.join("ai.json").join("mark"));
+    let mut start = Start::new(&app);
+    start.gate.report.app.seen = no_folder;
+    assert!(start.rest(nothing));
+    start.press(Key::Enter);
+    assert!(!is_open() && !start.rest(nothing));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

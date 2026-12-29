@@ -1,4 +1,5 @@
-//! The bug button and the page "Report a Bug" for an egui app (publik's contract, Dec 27 2026).
+//! The bug button, the page "Report a Bug" and the step that shows the button one time, for an egui
+//! app (publik's contract, Dec 27 and Dec 29 2026).
 //!
 //! The page is drawn in place of the app, so no key of the page reaches the app's shortcuts. It
 //! sends only what it shows. The report goes out through the system `curl`, as in `craft-publik`:
@@ -12,8 +13,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use egui::{
-    pos2, vec2, Button, Color32, Context, Event, Key, Rect, Response, RichText, Stroke, TextEdit,
-    TextStyle, Ui, Vec2, ViewportCommand, ViewportId,
+    pos2, vec2, Button, Color32, Context, Event, Id, Key, Modifiers, Rect, Response, RichText,
+    Stroke, TextEdit, TextStyle, Ui, Vec2, ViewportCommand, ViewportId,
 };
 use image::{
     codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageDecoder, ImageReader,
@@ -26,6 +27,10 @@ const LEAST: usize = 10;
 const MOST: usize = 4000;
 const PICTURES: usize = 3;
 const LONGEST: u32 = 1600;
+const STEP_TITLE: &str = "Found a bug? Have an idea?";
+const ANSWER: &str = "We will respond to you within 24 hours";
+/// The app is quiet for this long before the step comes, in seconds.
+const CALM: f64 = 1.0;
 
 /// What the app says about itself.
 pub struct App {
@@ -39,9 +44,13 @@ pub struct App {
     pub title: &'static str,
     /// Reads the publik install key (`pk_…`) of this computer.
     pub key: Box<dyn Fn() -> Option<String>>,
+    /// The file that says "the person has seen the step". None: the app has no step (a test).
+    pub seen: Option<PathBuf>,
 }
 
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// The step is on the screen.
+static STEP: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<Context> = OnceLock::new();
 static DEVICE: OnceLock<String> = OnceLock::new();
 /// The last pages and the last error texts.
@@ -49,6 +58,7 @@ static LOG: Mutex<[Vec<String>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
 /// Opens the page: for a menu, the tray and the Dock. Any thread may call it.
 pub fn open() {
+    STEP.store(false, SeqCst);
     OPEN.store(true, SeqCst);
     if let Some(ctx) = CTX.get() {
         // `Focus` does not bring back a window that is minimized.
@@ -60,12 +70,14 @@ pub fn open() {
 }
 
 /// Closes the page, for an app that must ask something now (work that is not saved). The text stays.
+/// The step goes away too, and comes again at the next start.
 pub fn close() {
     OPEN.store(false, SeqCst);
+    STEP.store(false, SeqCst);
 }
 
-/// Runs the `logic` of an app that has its shortcuts there. While the page covers the app, keys,
-/// clicks and dropped files are not for the app. Only Quit (Cmd+Q, Ctrl+Q) passes.
+/// Runs the `logic` of an app that has its shortcuts there. While the page or the step covers the
+/// app, keys, clicks and dropped files are not for the app. Only Quit (Cmd+Q, Ctrl+Q) passes.
 pub fn behind<T>(ctx: &Context, logic: impl FnOnce() -> T) -> T {
     if !is_open() {
         return logic();
@@ -83,8 +95,13 @@ pub fn behind<T>(ctx: &Context, logic: impl FnOnce() -> T) -> T {
     out
 }
 
-/// True while the page covers the app. The app's native menu must not run its commands then.
+/// True while the page or the step covers the app. The app's native menu must not run its commands
+/// then.
 pub fn is_open() -> bool {
+    page_open() || STEP.load(SeqCst)
+}
+
+fn page_open() -> bool {
     OPEN.load(SeqCst)
 }
 
@@ -559,6 +576,40 @@ enum State {
     Sent,
 }
 
+/// The step "Found a bug? Have an idea?".
+enum Step {
+    Off,
+    /// Waits for a quiet app: since when, and how often the app drew itself with no input.
+    Wait(f64, u32),
+    /// The button that has the keyboard (`Got It` first), and the part of the app that had it before.
+    Shown(bool, Option<Id>),
+}
+
+/// The app shows its main page and nothing else: no dialog, menu or window lies where the step
+/// goes, the window is in front, and no key, button or file is in use.
+fn quiet(ctx: &Context) -> bool {
+    let (center, idle) = ctx.input(|i| {
+        let used = |e: &Event| !matches!(e, Event::PointerMoved(_) | Event::PointerGone);
+        (
+            i.content_rect().center(),
+            i.viewport().focused != Some(false)
+                && !i.events.iter().any(used)
+                && !i.pointer.any_down()
+                && i.raw.hovered_files.is_empty(),
+        )
+    });
+    let free = |(x, y)| {
+        let layer = ctx.layer_id_at(center + vec2(x, y));
+        layer.is_none_or(|l| l.order == egui::Order::Background)
+    };
+    let (x, y) = (180.0, 110.0);
+    idle && !ctx.any_popup_open()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && [(0.0, 0.0), (-x, -y), (x, -y), (-x, y), (x, y)]
+            .into_iter()
+            .all(free)
+}
+
 enum Done {
     Picture(Option<Picture>),
     Sent(Result<(), String>),
@@ -575,6 +626,7 @@ pub struct Report {
     shown: bool,
     /// The height of the error and the button.
     foot: f32,
+    step: Step,
     key: Option<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -586,7 +638,13 @@ impl Report {
         if std::env::var_os(OPEN_AT_START).is_some_and(|v| v == "1") {
             OPEN.store(true, SeqCst);
         }
+        let new = app.seen.as_ref().is_some_and(|f| !f.exists());
         Report {
+            step: if new {
+                Step::Wait(f64::MAX, 0)
+            } else {
+                Step::Off
+            },
             app,
             text: String::new(),
             email: String::new(),
@@ -622,14 +680,14 @@ impl Report {
             }
         }
         // The app must see a window that closes: it asks about work that is not saved.
-        if is_open()
+        if page_open()
             && (ctx.input(|i| i.viewport().close_requested())
                 || ctx.input_mut(|i| i.consume_key(Default::default(), Key::Escape)))
         {
             OPEN.store(false, SeqCst);
         }
-        let first = is_open() && !self.shown;
-        self.shown = is_open();
+        let first = page_open() && !self.shown;
+        self.shown = page_open();
         if first {
             if self.state == State::Sent {
                 self.state = State::Write;
@@ -644,6 +702,144 @@ impl Report {
             self.draw(ui, first);
         }
         self.shown
+    }
+
+    /// The step that shows the button, one time for each install. Call it in each frame after the
+    /// sign-in, before the app draws. It waits until the app is quiet, and lies over the app.
+    pub fn step(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        if let Step::Wait(since, drawn) = self.step {
+            // An app that draws itself again and again plays, records or exports something.
+            let drawn = drawn + u32::from(ctx.input(|i| i.events.is_empty()));
+            let still = quiet(ctx) && since <= now && drawn <= 8;
+            let (since, drawn) = if still { (since, drawn) } else { (now, 0) };
+            if now - since < CALM {
+                self.step = Step::Wait(since, drawn);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(CALM + since - now));
+                return;
+            }
+            STEP.store(true, SeqCst);
+            self.step = Step::Shown(true, ctx.memory(|m| m.focused()));
+        }
+        let Step::Shown(got_it, before) = self.step else {
+            return;
+        };
+        // The window closes, or the app must ask something now.
+        if !STEP.load(SeqCst) || ctx.input(|i| i.viewport().close_requested()) {
+            STEP.store(false, SeqCst);
+            self.step = Step::Off;
+            return;
+        }
+        let id = Id::unique("publik-feedback-step");
+        if ctx.memory(|m| m.top_modal_layer().is_some_and(|l| l.id != id)) {
+            // A dialog of the app came: the step waits again.
+            STEP.store(false, SeqCst);
+            self.step = Step::Wait(now, 0);
+            return;
+        }
+        let turn = ctx.input_mut(|i| {
+            [Key::Tab, Key::ArrowLeft, Key::ArrowRight]
+                .iter()
+                .map(|k| {
+                    i.count_and_consume_key(Modifiers::NONE, *k)
+                        + i.count_and_consume_key(Modifiers::SHIFT, *k)
+                })
+                .sum::<usize>()
+                % 2
+                == 1
+        });
+        let got_it = got_it != turn;
+        self.step = Step::Shown(got_it, before);
+        let card = egui::Modal::new(id)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| self.card(ui, got_it));
+        let closed = card.should_close();
+        let (feedback, ok) = card.inner;
+        if closed || feedback || ok {
+            if let Some(file) = &self.app.seen {
+                let _ = file.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(file, "seen\n"); // not possible: the step comes at the next start
+            }
+            STEP.store(false, SeqCst);
+            self.step = Step::Off;
+            ctx.memory_mut(|m| match (before, m.focused()) {
+                (Some(before), _) => m.request_focus(before),
+                (None, Some(now)) => m.surrender_focus(now),
+                _ => {}
+            });
+            if feedback {
+                open();
+            }
+        }
+        // The app draws below the step, but it gets no key and no wheel. (`behind` lets Quit pass.)
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.raw.dropped_files.clear();
+            i.smooth_scroll_delta = Vec2::ZERO;
+        });
+    }
+
+    /// The card of the step. Gives back if `Send Feedback` and `Got It` were pressed.
+    fn card(&self, ui: &mut Ui, got_it: bool) -> (bool, bool) {
+        let (bg, fg) = look(ui);
+        let page = ui.ctx().content_rect();
+        let low = page.height() < 400.0;
+        let (edge, gap) = if low { (16, 4.0) } else { (24, 10.0) };
+        let wide = (page.width() - 24.0).min(440.0) - 32.0; // with its edges at most 440 px
+        ui.ctx()
+            .accesskit_node_builder(ui.layer_id().id, |dialog| dialog.set_label(STEP_TITLE));
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0, bg.lerp_to_gamma(fg, 0.3)))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::symmetric(16, edge))
+            .show(ui, |ui| {
+                ui.set_width(wide);
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
+                    paint(ui.painter(), rect, (bg, fg), 0.07, false);
+                    ui.add_space(gap);
+                    ui.heading(RichText::new(STEP_TITLE).strong());
+                    ui.add_space(gap);
+                    ui.label(format!(
+                        "Press this button at the top right at any time. Tell us what is broken, \
+                         what you miss, or what you think of {}.",
+                        self.app.name
+                    ));
+                    ui.add_space(gap / 2.0);
+                    let answer = "Leave your email, and we will respond to you within 24 hours.";
+                    ui.label(RichText::new(answer).strong());
+                    ui.add_space(2.0 * gap);
+                    ui.horizontal(|ui| {
+                        let size = vec2((wide - ui.spacing().item_spacing.x) / 2.0, 40.0);
+                        let middle = egui::Layout::centered_and_justified(egui::Direction::TopDown);
+                        let mut half = |button| {
+                            let add = |ui: &mut Ui| ring(ui, button, fg);
+                            ui.allocate_ui_with_layout(size, middle, add).inner
+                        };
+                        let feedback = half(Button::new("Send Feedback"));
+                        let ok = half(main("Got It", bg, fg));
+                        // The keyboard stays on the two buttons.
+                        let on = if got_it { ok.id } else { feedback.id };
+                        ui.memory_mut(|m| {
+                            if !m.has_focus(on) {
+                                m.request_focus(on);
+                            }
+                            let all = egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            };
+                            m.set_focus_lock_filter(on, all);
+                        });
+                        (feedback.clicked(), ok.clicked())
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner
     }
 
     /// The lines below "Also sent:".
@@ -696,6 +892,9 @@ impl Report {
                         "Thank you. It is now with the people who build {}.",
                         self.app.name
                     ));
+                    if !self.email.trim().is_empty() {
+                        ui.label(format!("{ANSWER}."));
+                    }
                     ui.add_space(8.0);
                     if ring(ui, main("Done", bg, fg), fg).clicked() {
                         OPEN.store(false, SeqCst);
@@ -744,8 +943,8 @@ impl Report {
 
     fn fields(&mut self, ui: &mut Ui, fg: Color32, first: bool, details: &str) {
         ui.add_enabled_ui(self.state == State::Write, |ui| {
-            let name = ui.label("What went wrong?").id;
-            let hint = "What did you do? What happened? What did you expect?";
+            let name = ui.label("What went wrong, or what is your idea?").id;
+            let hint = "What did you do? What happened? What do you want to see?";
             let field = ui
                 .add(
                     TextEdit::multiline(&mut self.text)
@@ -801,7 +1000,7 @@ impl Report {
             let field = ui
                 .add(
                     TextEdit::singleline(&mut self.email)
-                        .hint_text("We write to you when it is fixed")
+                        .hint_text(ANSWER)
                         .char_limit(320)
                         .desired_width(f32::INFINITY)
                         .margin(vec2(10.0, 8.0)),
@@ -970,9 +1169,18 @@ fn ring(ui: &mut Ui, button: Button<'_>, fg: Color32) -> Response {
 pub fn button(ui: &mut Ui, size: f32) -> Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, TITLE));
-    let (bg, fg) = colors(ui.visuals());
     let (over, focus) = (r.hovered() || r.is_pointer_button_down_on(), r.has_focus());
-    let p = ui.painter();
+    let fill = if over { 0.18 } else { 0.07 };
+    paint(ui.painter(), rect, colors(ui.visuals()), fill, focus);
+    if r.clicked() {
+        open();
+    }
+    r.on_hover_text(TITLE)
+}
+
+/// The circle and the bug. `fill`: how much of the text color is in the circle.
+fn paint(p: &egui::Painter, rect: Rect, (bg, fg): (Color32, Color32), fill: f32, focus: bool) {
+    let size = rect.width();
     let line = if focus {
         Stroke::new(2.0, fg)
     } else {
@@ -981,11 +1189,11 @@ pub fn button(ui: &mut Ui, size: f32) -> Response {
     p.circle(
         rect.center(),
         size / 2.0 - 1.0,
-        bg.lerp_to_gamma(fg, if over { 0.18 } else { 0.07 }),
+        bg.lerp_to_gamma(fg, fill),
         line,
     );
-    // The bug on a field of 24 x 24, drawn 20 px large (smaller in a low bar).
-    let k = (size - 12.0).clamp(12.0, 20.0) / 24.0;
+    // The bug on a field of 24 x 24, drawn 20 px large (smaller in a low bar, larger in the step).
+    let k = (size - 12.0).clamp(12.0, (size * 20.0 / 36.0).max(20.0)) / 24.0;
     let at = |x: f32, y: f32| rect.center() + vec2(x - 12.0, y - 13.0) * k;
     let ink = Stroke::new(1.8 * k.max(0.7), fg);
     p.rect_stroke(
@@ -1009,10 +1217,6 @@ pub fn button(ui: &mut Ui, size: f32) -> Response {
     ] {
         p.line_segment([at(a, b), at(c, d)], ink);
     }
-    if r.clicked() {
-        open();
-    }
-    r.on_hover_text(TITLE)
 }
 
 /// The button at the top right of the window, for a page with no bar. `free` is the distance from
