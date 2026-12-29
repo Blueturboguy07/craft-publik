@@ -699,6 +699,9 @@ impl Report {
             });
         }
         if self.shown {
+            if let Step::Wait(since, _) = &mut self.step {
+                *since = f64::MAX; // the app is not quiet: it waits again when the page closes
+            }
             self.draw(ui, first);
         }
         self.shown

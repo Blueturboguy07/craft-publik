@@ -529,6 +529,14 @@ fn the_step_shows_the_button_one_time() {
     assert!(start.rest(nothing));
     close();
     assert!(!start.rest(nothing) && !mark.exists());
+    // The page is open while the step waits: the step does not jump in when the page closes.
+    let mut start = Start::new(&app);
+    start.frame(vec![], nothing);
+    open();
+    assert!(!start.rest(nothing));
+    assert!(find(&start.press(Key::Escape), STEP_TITLE).is_none() && !page_open());
+    assert!(start.rest(nothing));
+    close();
     // The mark cannot be written: one time for each start.
     let no_folder = Some(dir.join("ai.json").join("mark"));
     let mut start = Start::new(&app);
