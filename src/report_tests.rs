@@ -635,6 +635,47 @@ fn the_step_leaves_a_person_who_writes_alone() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The key that closes the step and stays down is not for the app: its repeats add no line or space.
+#[test]
+fn a_key_that_closes_the_step_and_stays_down_does_not_reach_the_app() {
+    let _one = SCREEN.lock();
+    let (dir, mark, app) = install("held");
+
+    for (way, k) in [("Enter", Key::Enter), ("Space", Key::Space)] {
+        // The events of one frame while the key stays down, as the window system sends them.
+        let down = || {
+            let mut events = vec![key(k, Modifiers::NONE)];
+            if k == Key::Space {
+                events.push(Event::Text(" ".into()));
+            }
+            events
+        };
+        let got = std::cell::Cell::new(0);
+        let count = |ctx: &Context| {
+            let n = ctx.input(|i| {
+                let typed = i.events.iter().filter(|e| matches!(e, Event::Text(_)));
+                usize::from(i.key_pressed(k)) + typed.count()
+            });
+            got.set(got.get() + n);
+        };
+        let mut start = Start::new(&app);
+        assert!(start.comes(count), "{way}");
+        start.time += 1.0;
+        for _ in 0..5 {
+            start.frame(down(), count);
+        }
+        assert!(!is_open() && mark.exists(), "{way} closes the step");
+        assert_eq!(got.get(), 0, "{way} stays down: the app gets nothing");
+        // Let go, and press again: that press is for the app.
+        start.frame(vec![up(k)], count);
+        start.frame(down(), count);
+        assert!(got.get() > 0, "{way}, pressed again");
+        start.frame(vec![up(k)], count);
+        std::fs::remove_file(&mark).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// No word of the card stands alone on the last line. The width takes the place of the other fonts
 /// of the apps.
 #[test]
