@@ -655,6 +655,8 @@ pub struct Report {
     /// The height of the error and the button.
     foot: f32,
     step: Step,
+    /// The keys that closed the step and are still down.
+    held: Vec<Key>,
     key: Option<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -677,6 +679,7 @@ impl Report {
             error: String::new(),
             shown: false,
             foot: 56.0,
+            held: Vec::new(),
             key: None,
             tx,
             rx,
@@ -735,6 +738,17 @@ impl Report {
     /// sign-in, before the app draws. It waits until the app is quiet, and lies over the app.
     pub fn step(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
+        if !self.held.is_empty() {
+            // Until the person lets go, its repeats are not for the app.
+            self.held.retain(|k| ctx.input(|i| i.keys_down.contains(k)));
+            ctx.input_mut(|i| {
+                i.events.retain(|e| match e {
+                    Event::Key { key, repeat, .. } => !(*repeat && self.held.contains(key)),
+                    Event::Text(text) => !(text == " " && self.held.contains(&Key::Space)),
+                    _ => true,
+                });
+            });
+        }
         if let Step::Wait(until, drawn) = self.step {
             // An app that draws itself again and again plays, records or exports something.
             let drawn = drawn + u32::from(ctx.input(|i| i.events.is_empty()));
@@ -812,6 +826,10 @@ impl Report {
             }
             STEP.store(false, SeqCst);
             self.step = Step::Off;
+            self.held = ctx.input(|i| {
+                let keys = [Key::Enter, Key::Space, Key::Escape].into_iter();
+                keys.filter(|k| i.keys_down.contains(k)).collect()
+            });
             ctx.memory_mut(|m| match (before, m.focused()) {
                 (Some(before), _) => m.request_focus(before),
                 (None, Some(now)) => m.surrender_focus(now),
