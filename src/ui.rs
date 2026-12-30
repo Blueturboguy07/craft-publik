@@ -125,20 +125,24 @@ impl GateUi for SlotUi {
 /// ```
 ///
 /// The gate also draws the page "Report a Bug" (`report`) in place of the app, before and after
-/// the sign-in. The app puts `report::button(ui, 32.0)` at the right end of its top bar and calls
-/// `report::open()` from its Help menu. An app that has its shortcuts in `logic` wraps that call
-/// in `report::behind`.
+/// the sign-in. One time for each install, on the first quiet main page after the sign-in, it shows
+/// the step "Found a bug? Have an idea?" over the app. The app puts `report::button(ui, 32.0)` at
+/// the right end of its top bar and calls `report::open()` from its Help menu. An app that has its
+/// shortcuts in `logic` wraps that call in `report::behind`.
 pub struct Gate {
     app: AppInfo,
     slot: Arc<Mutex<Option<Shown>>>,
     rx: Option<Receiver<Passed>>,
-    passed: Option<Passed>,
-    report: Report,
+    pub(crate) passed: Option<Passed>,
+    pub(crate) report: Report,
 }
 
-/// The page "Report a Bug" of this app.
-fn report_of(app: &AppInfo) -> Report {
+/// The page "Report a Bug" of this app. `step`: with the step that shows the button one time. Its
+/// mark lies next to `ai.json`, or in publik's folder when the app names no folder.
+pub(crate) fn report_of(app: &AppInfo, step: bool) -> Report {
     let slug = app.slug;
+    let mark = |dir: &std::path::PathBuf| dir.join(format!("{slug}-feedback-step"));
+    let dir = app.config_dir.clone().or_else(credential::publik_dir);
     Report::new(report::App {
         slug,
         name: app.name,
@@ -146,6 +150,7 @@ fn report_of(app: &AppInfo) -> Report {
         url: crate::api_url(app.endpoints.report),
         title: app.endpoints.report_title,
         key: Box::new(move || credential::read(slug).map(|c| c.key)),
+        seen: dir.as_ref().filter(|_| step).map(mark),
     })
 }
 
@@ -155,7 +160,7 @@ impl Gate {
         #[cfg(target_os = "macos")]
         crate::dock::install(report::open);
         let mut g = Gate {
-            report: report_of(&app),
+            report: report_of(&app, true),
             app,
             slot: Arc::new(Mutex::new(None)),
             rx: None,
@@ -184,7 +189,7 @@ impl Gate {
     #[doc(hidden)]
     pub fn for_test(app: AppInfo) -> Self {
         Gate {
-            report: report_of(&app),
+            report: report_of(&app, false),
             app,
             slot: Arc::new(Mutex::new(None)),
             rx: None,
@@ -225,6 +230,7 @@ impl Gate {
             return false;
         }
         if passed {
+            self.report.step(ui.ctx());
             return true;
         }
         let top = if cfg!(target_os = "macos") {
@@ -232,6 +238,11 @@ impl Gate {
         } else {
             16.0
         };
+        if !ui.visuals().dark_mode {
+            // The app draws nothing yet, and the window's own clear color is near black.
+            let bg = report::colors(ui.visuals()).0;
+            ui.painter().rect_filled(ui.ctx().content_rect(), 0.0, bg);
+        }
         report::corner(ui.ctx(), egui::vec2(16.0, top));
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let shown = self
